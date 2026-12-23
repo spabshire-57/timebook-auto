@@ -30,8 +30,9 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install Android SDK Platform 35 & Build Tools
+      - name: Install Android SDK Platform 35 & Build Tools 35.0.0
         run: |
+          set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | sort -V | tail -n1)"
           if [[ -z "$SDKMANAGER" ]]; then
@@ -40,12 +41,27 @@ jobs:
           fi
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+          BT_DIR="$SDK_ROOT/build-tools/35.0.0"
+          PT_DIR="$SDK_ROOT/platform-tools"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$BT_DIR" >> "$GITHUB_PATH"
+          echo "$PT_DIR" >> "$GITHUB_PATH"
+
+          for bin in aapt2 zipalign apksigner; do
+            if [[ ! -x "$BT_DIR/$bin" ]]; then
+              echo "::error::Missing $BT_DIR/$bin"
+              ls -la "$BT_DIR" || true
+              exit 1
+            fi
+          done
+          echo "[OK] Verified aapt2, zipalign, apksigner in $BT_DIR"
 
       - name: Extract version & prepare build
         id: meta
         run: |
+          set -euo pipefail
           VER="$(grep -E '^VERSION_NAME="' build_timebook_auto_termux.bash | head -n1 | cut -d'"' -f2)"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
@@ -61,16 +77,13 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
+          set -euo pipefail
           if [[ -z "$KEYSTORE_BASE64" ]]; then
             echo "::error::Missing KEYSTORE_BASE64 secret. Run setup-timebook-github.sh first."
             exit 1
           fi
           mkdir -p "$HOME/.android"
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$HOME/.android/timebook-release.keystore"
-
-      - name: Run build script audit
-        run: |
-          bash build_timebook_auto_termux.bash --update-repo "${{ github.repository }}" ${{ steps.meta.outputs.extra_flag }} --audit
 
       - name: Build & sign ARM64 APK
         env:
@@ -80,35 +93,20 @@ jobs:
           KEY_PASS: ${{ secrets.KEY_PASS }}
           TIMEBOOK_UPDATE_REPO: ${{ github.repository }}
         run: |
-          # Generate Gradle project via --dry-run (audit + project gen)
-          bash build_timebook_auto_termux.bash --update-repo "${{ github.repository }}" ${{ steps.meta.outputs.extra_flag }} --dry-run || true
-          PROJ="$HOME/.cache/timebook-auto-build/project"
-          if [[ ! -d "$PROJ" ]]; then
-            echo "::error::Generated project directory not found at $PROJ"
+          set -euo pipefail
+          # Point the build script's signing variables at the restored CI keystore secrets
+          cp build_timebook_auto_termux.bash /tmp/ci_timebook_build.bash
+          sed -i 's|^KEYSTORE_PATH=.*|KEYSTORE_PATH="${KEYSTORE_PATH}"|' /tmp/ci_timebook_build.bash
+          sed -i 's|^KEY_ALIAS=.*|KEY_ALIAS="${KEY_ALIAS}"|' /tmp/ci_timebook_build.bash
+          sed -i 's|^KEY_PASS=.*|KEY_PASS="${KEY_PASS}"|' /tmp/ci_timebook_build.bash
+          sed -i 's|--ks-pass "pass:\${KEY_PASS}"|--ks-pass "pass:${KEYSTORE_PASS}"|' /tmp/ci_timebook_build.bash
+          bash /tmp/ci_timebook_build.bash --update-repo "${{ github.repository }}" ${{ steps.meta.outputs.extra_flag }}
+          rm -f /tmp/ci_timebook_build.bash "$KEYSTORE_PATH"
+          if [[ ! -f "$HOME/${{ steps.meta.outputs.apk_name }}" ]]; then
+            echo "::error::Signed APK not found at $HOME/${{ steps.meta.outputs.apk_name }}"
+            ls -la "$HOME" || true
             exit 1
           fi
-          cd "$PROJ"
-          if [[ -f ./gradlew ]]; then
-            ./gradlew assembleRelease --no-daemon
-          else
-            gradle assembleRelease --no-daemon
-          fi
-          UNSIGNED="$(find app/build/outputs/apk/release -name '*unsigned*.apk' -o -name 'app-release.apk' | head -n1)"
-          if [[ -z "$UNSIGNED" ]]; then
-            echo "::error::Release APK not found"
-            exit 1
-          fi
-          ZIPALIGN="$(find "$ANDROID_HOME/build-tools" -name zipalign | sort -V | tail -n1)"
-          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)"
-          "$ZIPALIGN" -f -p 4 "$UNSIGNED" "$HOME/aligned.apk"
-          "$APKSIGNER" sign \
-            --ks "$KEYSTORE_PATH" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass "pass:${KEYSTORE_PASS}" \
-            --key-pass "pass:${KEY_PASS}" \
-            --out "$HOME/${{ steps.meta.outputs.apk_name }}" \
-            "$HOME/aligned.apk"
-          rm -f "$HOME/aligned.apk" "$KEYSTORE_PATH"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
