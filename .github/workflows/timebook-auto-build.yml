@@ -94,12 +94,17 @@ jobs:
           TIMEBOOK_UPDATE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # Point the build script's signing variables at the restored CI keystore secrets
+          # Point the CI build copy at the restored keystore secrets and remove the Termux-only AAPT2 override
           cp build_timebook_auto_termux.bash /tmp/ci_timebook_build.bash
           sed -i 's|^KEYSTORE_PATH=.*|KEYSTORE_PATH="${KEYSTORE_PATH}"|' /tmp/ci_timebook_build.bash
           sed -i 's|^KEY_ALIAS=.*|KEY_ALIAS="${KEY_ALIAS}"|' /tmp/ci_timebook_build.bash
           sed -i 's|^KEY_PASS=.*|KEY_PASS="${KEY_PASS}"|' /tmp/ci_timebook_build.bash
           sed -i 's|--ks-pass "pass:\${KEY_PASS}"|--ks-pass "pass:${KEYSTORE_PASS}"|' /tmp/ci_timebook_build.bash
+          sed -i '/^android\.aapt2FromMavenOverride=/d' /tmp/ci_timebook_build.bash
+          if grep -q 'aapt2FromMavenOverride' /tmp/ci_timebook_build.bash; then
+            echo "::error::Failed to strip Termux aapt2FromMavenOverride from CI build copy"
+            exit 1
+          fi
           bash /tmp/ci_timebook_build.bash --update-repo "${{ github.repository }}" ${{ steps.meta.outputs.extra_flag }}
           rm -f /tmp/ci_timebook_build.bash "$KEYSTORE_PATH"
           if [[ ! -f "$HOME/${{ steps.meta.outputs.apk_name }}" ]]; then
